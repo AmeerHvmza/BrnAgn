@@ -1,0 +1,1021 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric, calc}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{fancyhdr}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=black,
+  urlcolor=blue,
+  citecolor=black
+}
+
+\lstdefinestyle{code}{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  breakatwhitespace=false,
+  columns=fullflexible,
+  frame=single,
+  numbers=none,
+  captionpos=b,
+  backgroundcolor=\color{black!3},
+  showstringspaces=false
+}
+\lstset{style=code}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small BrnAgn: A 21-Day Gamified Self-Improvement Companion}
+\fancyhead[R]{\small \thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\title{BrnAgn}
+\date{}
+\author{}
+
+\begin{document}
+
+% ---------------------------------------------------------------------------
+% Title page
+% ---------------------------------------------------------------------------
+\begin{titlepage}
+\centering
+\vspace*{1.2cm}
+{\Huge\bfseries BrnAgn\par}
+\vspace{0.4cm}
+{\Large A 21-Day Gamified Self-Improvement Companion\par}
+{\Large with an AI Mentor\par}
+\vspace{0.6cm}
+{\large Design, Methodology, and System Architecture\par}
+\vspace{1.6cm}
+
+\vspace{1.6cm}
+{\bfseries Technical Project Report\par}
+\vspace{0.15cm}
+Independent Software Project --- Full-Stack Mobile Application\par
+\vspace{0.15cm}
+Built with React Native, Expo, Supabase (Postgres / Auth / Realtime / Edge Functions), and Groq\par
+
+\vfill
+\today
+\end{titlepage}
+
+% ---------------------------------------------------------------------------
+% Abstract
+% ---------------------------------------------------------------------------
+\thispagestyle{empty}
+\begin{abstract}
+\noindent
+This report documents the design and implementation of BrnAgn, a mobile
+application that turns a 21-day self-improvement plan into a structured,
+gamified program rather than an open-ended habit list. The program is fixed
+length (three 7-day levels), covers six habit categories chosen from an
+8-step onboarding questionnaire, and is generated once per user by a
+deterministic algorithm that biases task selection toward the categories a
+user rates as weakest. Adherence is reinforced through a streak/XP system
+with two selectable difficulty modes, a four-stage avatar art progression,
+a single shared community channel, and an in-app AI mentor --- ``Kael the
+Wise'' --- built on Groq's free-tier hosted inference and given live access
+to the user's actual day number, streak, goal, and weak categories on every
+message. The backend is Supabase end to end (Postgres, Auth, Realtime, and
+one Edge Function), with Row Level Security as the sole authorization
+boundary, since the client talks to Postgres directly with an anonymous
+key. This document describes the problem the application addresses, the
+concrete mechanics implemented, the system architecture, the
+implementation methodology, the verification performed, and an honest
+accounting of the project's limitations and scaling ceilings. Every
+mechanic, table, policy, and constant referenced below was verified
+directly against the repository's source at the time of writing; where a
+capability was only ever planned and not built, that gap is stated
+explicitly rather than presented as shipped.
+
+\vspace{0.4cm}
+\noindent\textbf{Keywords:} Habit Formation, Gamification, Row Level
+Security, Supabase, Retrieval-Free LLM Coaching, Prompt Engineering, React
+Native, Streak Mechanics.
+\end{abstract}
+
+\newpage
+\tableofcontents
+\newpage
+
+% ===========================================================================
+\section{Introduction}
+
+\subsection{Context and Motivation}
+
+BrnAgn was built as a complete, end-to-end mobile product: an Expo/React
+Native client, a Supabase backend (Postgres, Auth, Realtime, Edge
+Functions), and an AI mentor feature layered on top of the core habit-loop
+once the base product was working. The project was built under an explicit
+zero-budget constraint --- every infrastructure choice documented in
+Section~3 reflects that.
+
+Habit-tracking software is a mature, crowded category, but the dominant
+failure mode across it is well known: low adherence and high early dropout,
+because a flat, undifferentiated checklist gives the user no feedback loop
+and no sense of forward motion. BrnAgn's core hypothesis is that a
+\emph{fixed-length, escalating-difficulty program} with real stakes
+(streaks that reset, XP that can be lost) and a mentor that references the
+user's actual state, rather than an open-ended list, produces a
+meaningfully different experience.
+
+\subsection{Problem Statement}
+
+Most comparable habit apps fall into one of two camps: (a) an open-ended,
+flat task list with a streak counter bolted on (e.g.\ Streaks), where the
+streak is the only structure, or (b) a full persistent RPG-style
+progression system with an in-app economy (e.g.\ Habitica), where the scope
+is large and the game layer can overshadow the actual habit content. Human
+coaching apps (e.g.\ Rise) typically place AI or human coaching behind a
+premium layer, separate from the core loop.
+
+The problem BrnAgn set out to solve was to build something in between: a
+\emph{time-boxed, structured} program (21 days, three difficulty bands, six
+fixed categories) with genuine escalating difficulty, or real streak/XP
+stakes, and a first-class AI mentor grounded in the user's actual program
+state, without the scope of a full RPG economy and without gating
+coaching behind a separate premium tier.
+
+\subsection{Objectives}
+
+\begin{itemize}[leftmargin=1.5em]
+  \item Generate a deterministic, weighted 21-day task program from a
+  6-category self-rating questionnaire, biased toward the user's weakest
+  categories while guaranteeing minimum coverage of every category.
+  \item Enforce two selectable difficulty modes with materially different
+  consequences for a missed day (streak-only vs.\ streak-and-XP loss).
+  \item Resolve multi-day gaps in one pass, correctly, from any offline
+  duration, without relying on a server-side scheduler.
+  \item Lock the client's Postgres access down with Row Level Security as
+  the sole authorization boundary, since no server-side API layer sits
+  in front of the database.
+  \item Provide an AI mentor that answers with the user's real program
+  state in context, under a strict, non-negotiable crisis-handling
+  safety boundary, on a zero-cost inference provider.
+  \item Provide a lightweight offline cache and a single shared community
+  channel, without over-building either into infrastructure the project
+  does not need at its current scale.
+\end{itemize}
+
+% ===========================================================================
+\section{Background and Related Concepts}
+
+\subsection{Habit Formation, Streaks, and Loss Aversion}
+
+A visible streak counter that resets to zero on a missed day is a
+well-established adherence lever: it converts ``did I do today's tasks''
+into ``will I break the streak,'' which for many users is a stronger
+motivator than the underlying task itself. BrnAgn's streak
+(\texttt{progress.current\_streak}) is computed entirely client-side by the
+rollover algorithm described in Section~5.3, and is the single number most
+of the app's other feedback (notifications, the avatar HUD, Kael's context
+block) is built around.
+
+\subsection{Difficulty Modes and Variable Reward Structure}
+
+BrnAgn exposes two difficulty modes, selected once at onboarding and locked
+for the program's duration: \texttt{easy} (a missed day resets the streak
+only) and \texttt{hard} (a missed day resets the streak \emph{and}
+deducts the summed XP value of every missed task from the user's total).
+Layered on top of this, task difficulty itself escalates across three
+day-bands (days 1--7 easy, 8--14 medium, 15--21 hard task-pool tiers), so
+the program is not statically difficult from day one --- both the
+mode-level stakes and the day-level difficulty are separate, deliberately
+distinct axes (Section~5.1).
+
+\subsection{LLM-Based Coaching and Prompt Engineering}
+
+Rather than a generic chatbot, BrnAgn's mentor (``Kael the Wise'') is
+built entirely around a single, carefully constructed system prompt that
+defines a persona, a set of behavioral instructions, and a set of hard,
+non-negotiable safety boundaries (Section~6.1). The prompt is paired with
+a structured, labeled context block (Section~6.2) built from the user's
+live database state, rather than free-form prose, so the model can reliably
+extract individual facts (current day, streak, goal, weak categories)
+rather than having to parse a narrative summary.
+
+\subsection{Supabase as a Backend-as-a-Service}
+
+Supabase provides a managed Postgres database, an authentication service,
+a Realtime layer built on Postgres logical replication, and serverless
+Edge Functions, all on a single free tier. Because the mobile client talks
+to this stack directly using an anonymous/publishable API key rather than
+through a custom server, \emph{Row Level Security (RLS) is the only
+authorization boundary in this system} --- this is treated as a first-class
+architectural decision throughout this report, not a footnote (Section~3.3).
+
+% ===========================================================================
+\section{Requirements and Design Choices}
+
+\subsection{Functional Requirements}
+
+\begin{itemize}[leftmargin=1.5em]
+  \item Complete an 8-step onboarding flow and generate a 21-day program
+  from the resulting answers.
+  \item Complete, un-complete, and view tasks on the active day only; past
+  and future days are read-only.
+  \item Automatically resolve any number of missed day-boundaries on
+  return, with correct streak/XP effects.
+  \item Swap or customize individual tasks on \emph{upcoming} (not yet
+  active) days only.
+  \item View streak, XP, level, and per-category completion statistics.
+  \item Converse with an AI mentor that has access to the user's real
+  program state, bounded to three user-initiated messages per day.
+  \item Post to and read from a single, shared, anonymous community feed.
+  \item Receive locally scheduled morning/evening reminders.
+\end{itemize}
+
+\subsection{Key Design Decisions and Rationale}
+
+Table~\ref{tab:decisions} summarizes the principal architectural decisions
+and the tradeoff accepted for each, all made under the project's
+zero-budget constraint.
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}L{3.1cm}L{3.6cm}L{7.3cm}@{}}
+\toprule
+\textbf{Decision} & \textbf{Choice} & \textbf{Rationale / Tradeoff Accepted} \\
+\midrule
+Backend & Supabase (Postgres, Auth, Realtime, Edge Functions) & One managed free tier covers the whole backend; hard ceilings on every dimension at once (Section~12). \\
+Authorization & Row Level Security only, no custom API server & Client uses the anon key directly; RLS is the entire boundary (Section~3.3). \\
+Day-boundary rollover & Client-triggered, on app mount / foreground & No cron job or scheduled function exists; costs nothing, but depends on the user opening the app (Section~12.2). \\
+Mentor LLM & Groq, \texttt{llama-3.3-70b-versatile} & Free tier, no per-token billing; hard 1{,}000 req/day, 30 req/min account-wide ceiling (Section~6.3, Section~12.2). \\
+Per-user mentor cap & 3 user messages/day (\texttt{DAILY\_MESSAGE\_CAP}) & Keeps aggregate usage inside Groq's shared account ceiling as the user base grows. \\
+Offline strategy & \texttt{expo-sqlite} read-through cache + mutation queue, server always authoritative & Avoids full bidirectional sync/conflict resolution; only queued writes are replayed, never a whole cached snapshot pushed back. \\
+Notifications & \texttt{expo-notifications}, local calendar triggers only & No push-delivery infrastructure needed; reminders do not survive reinstall and cannot be server-triggered (Section~7.2, Section~12.2). \\
+Moderation & \texttt{report\_message()} SECURITY DEFINER RPC, boolean flag only & Sidesteps RLS's row-only (not column-only) update scoping; no moderation dashboard exists yet (Section~12.1). \\
+\bottomrule
+\end{tabular}
+\caption{Principal design decisions and their justification.}
+\label{tab:decisions}
+\end{table}
+
+\subsection{Security Model: Row Level Security}
+
+Because the client holds only the anonymous/publishable Supabase key,
+every table's RLS policies were written in the same migration that created
+the table, never as a follow-up --- an unprotected table between creation
+and a later ``add RLS'' migration would be a real, exploitable window.
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Every user-owned table} (\texttt{users},
+  \texttt{profile\_answers}, \texttt{program\_days}, \texttt{progress},
+  \texttt{coach\_messages}) uses the same pattern: \texttt{SELECT} and
+  \texttt{INSERT} (and \texttt{UPDATE} where mutation is expected) scoped
+  to \texttt{user\_id = auth.uid()} (or \texttt{id = auth.uid()} for
+  \texttt{users}). \textbf{No table in this schema has a client-facing
+  \texttt{DELETE} policy} --- nothing in the app deletes rows, by design.
+  \item \textbf{The \texttt{users} table specifically requires an
+  \texttt{INSERT} policy}, not just \texttt{SELECT}/\texttt{UPDATE}: the
+  very first write at sign-up is a user inserting their own row, and RLS
+  with only read/update policies would silently block that write, breaking
+  sign-up before it starts.
+  \item \textbf{\texttt{task\_pool}} is fully public for \texttt{SELECT}
+  (\texttt{using (true)}) with no client insert/update/delete policy at
+  all --- it is static reference content, writable only via the SQL editor
+  or a service-role key.
+  \item \textbf{\texttt{messages}} (the community feed) is globally
+  readable but insert-scoped to the poster. Moderation cannot be expressed
+  as ``an update policy scoped to one column'' --- Postgres RLS filters
+  rows, not columns. The committed solution is a \texttt{SECURITY DEFINER}
+  function (Listing~\ref{lst:reportfn}) that does nothing but flip
+  \texttt{reported = true} on one row, with all broader
+  \texttt{UPDATE} privileges revoked from \texttt{public}.
+\end{itemize}
+
+\begin{lstlisting}[language=SQL, caption={The moderation RPC: a SECURITY DEFINER function scoped to exactly one column-equivalent effect (\texttt{supabase/migrations/0003\_report\_message\_rpc.sql}).}, label={lst:reportfn}]
+create or replace function report_message(message_id uuid)
+returns void
+language sql
+security definer
+set search_path = public
+as $$
+  update messages set reported = true where id = message_id;
+$$;
+
+revoke all on function report_message(uuid) from public;
+grant execute on function report_message(uuid) to authenticated;
+\end{lstlisting}
+
+% ===========================================================================
+\section{System Architecture}
+
+The system is organized into three tiers: the Expo/React Native client, the
+Supabase backend, and the Groq inference provider used only by the
+\texttt{coach-chat} Edge Function. Figure~\ref{fig:arch} shows the
+components and their interactions.
+
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[
+    node distance=0.8cm and 0.9cm,
+    box/.style={draw, rounded corners, minimum height=1.0cm, align=center, font=\small},
+    sub/.style={draw, rounded corners, minimum height=0.75cm, align=center, font=\scriptsize, fill=black!3},
+    arr/.style={-{Latex[length=2.2mm]}, thick},
+    lbl/.style={font=\tiny, fill=white, inner sep=1.5pt}
+  ]
+  \node[box, minimum width=4.6cm] (client) {\textbf{Client}\\Expo / React Native};
+  \node[sub, below=of client, xshift=-1.5cm, minimum width=2.0cm] (tabs) {Bottom Tabs};
+  \node[sub, right=of tabs, minimum width=2.0cm] (stores) {Zustand Stores};
+  \node[sub, right=of stores, minimum width=2.0cm] (sqlite) {expo-sqlite\\cache};
+
+  \node[box, right=3.6cm of client, minimum width=5.0cm] (supabase) {\textbf{Supabase}};
+  \node[sub, below=of supabase, xshift=-1.7cm, minimum width=1.7cm] (pg) {Postgres\\+ RLS};
+  \node[sub, right=of pg, minimum width=1.7cm] (auth) {Auth};
+  \node[sub, right=of auth, minimum width=1.7cm] (rt) {Realtime};
+
+  \node[box, below=2.3cm of supabase, minimum width=5.0cm] (edge) {Edge Function\\\texttt{coach-chat}};
+  \node[box, below=1.4cm of edge, minimum width=5.0cm] (groq) {\textbf{Groq}\\\texttt{llama-3.3-70b-versatile}};
+
+  \draw[arr] (client.east) -- (supabase.west) node[lbl, midway, above] {REST / RPC};
+
+  \coordinate (rtDrop) at ($(rt.south)+(0,-0.5)$);
+  \coordinate (farLeft) at ($(client.west)+(-0.9,0)$);
+  \draw[arr] (rt.south) -- (rtDrop) -- (farLeft |- rtDrop) -- (farLeft |- client.west) -- (client.west);
+  \node[lbl] at ($(rtDrop)!0.5!(farLeft |- rtDrop)$) {postgres\_changes};
+
+  \draw[arr] (pg.south) -- ($(pg.south)+(0,-0.45)$) -| (edge.north)
+    node[lbl, pos=0.78] {invoke};
+  \draw[arr] (edge) -- (groq) node[lbl, midway] {chat completions};
+\end{tikzpicture}
+\caption{High-level architecture. The client never holds the Groq API key; only the \texttt{coach-chat} Edge Function calls Groq, using a secret stored server-side.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Component Responsibilities}
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Navigation} (\texttt{app/(app)/\_layout.tsx}): five bottom
+  tabs --- Quest, Stats, Mentor, Edit, Settings --- with Community reachable
+  only from Settings, not a tab.
+  \item \textbf{State} (\texttt{src/stores/}): one Zustand store per
+  domain --- \texttt{authStore}, \texttt{onboardingStore},
+  \texttt{programStore}, \texttt{progressStore}, \texttt{notificationStore},
+  \texttt{communityStore}, \texttt{coachStore}.
+  \item \textbf{Offline cache} (\texttt{src/lib/sqliteCache.ts}): a
+  serialized-queue wrapper around \texttt{expo-sqlite}, holding
+  \texttt{cached\_program\_days}, \texttt{cached\_progress}, and a
+  \texttt{mutation\_queue} table for writes made while offline.
+  \item \textbf{Database} (\texttt{supabase/migrations/0001\_init.sql} through
+  \texttt{0004\_coach.sql}): \texttt{users}, \texttt{profile\_answers},
+  \texttt{task\_pool}, \texttt{program\_days}, \texttt{progress},
+  \texttt{messages}, \texttt{coach\_messages}, all RLS-protected.
+  \item \textbf{Edge Function} (\texttt{supabase/functions/coach-chat/}):
+  the only server-side code in the project; proxies Groq so the API key
+  never reaches the client.
+\end{itemize}
+
+% ===========================================================================
+\section{Methodology and Implementation}
+
+This section follows the data as it flows through the system: from
+onboarding, through the daily loop, to editing and offline caching.
+
+\subsection{Onboarding and Program Generation}
+
+Onboarding is exactly 8 steps (\texttt{ONBOARDING\_STEP\_COUNT =
+CATEGORIES.length + 2} in \texttt{src/stores/onboardingStore.ts}): one
+\texttt{low}/\texttt{medium}/\texttt{high} self-rating question per
+category (six steps), one free-text goal (``What's your why?''), and one
+difficulty-mode choice. \texttt{generateProgram()}
+(\texttt{src/features/generator/generateProgram.ts}) then builds all 21
+days up front, not incrementally:
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item A \emph{weighted pool} is built: any category rated \texttt{low}
+  gets weight 3 in the pool, everything else weight 1
+  (\texttt{buildWeightedPool}).
+  \item The pool is deterministically shuffled with a seeded PRNG
+  (\texttt{mulberry32}, seed \texttt{1337}), so generation is reproducible
+  and testable.
+  \item Each of the 21 days walks a rotating window over the shuffled pool
+  to pick 4 distinct categories (\texttt{pickCategoriesForDay}).
+  \item A correctness backstop, \texttt{enforceMinimumCoverage}, guarantees
+  every category appears at least \texttt{MIN\_CATEGORY\_APPEARANCES = 2}
+  times across the full 21 days, regardless of how skewed the
+  questionnaire answers were.
+  \item For each selected category, a task is drawn from \texttt{task\_pool}
+  at the day's tier (\texttt{easy}/\texttt{medium}/\texttt{hard}, by
+  day-band), falling back to an easier tier with a logged warning if the
+  pool has a content gap.
+\end{enumerate}
+
+\begin{lstlisting}[caption={Weighted category pool construction (\texttt{src/features/generator/generateProgram.ts}).}, label={lst:weightedpool}]
+function buildWeightedPool(categoryLevels: CategoryLevels): Category[] {
+  const pool: Category[] = [];
+  for (const category of CATEGORIES) {
+    const weight = categoryLevels[category] === 'low' ? 3 : 1;
+    for (let i = 0; i < weight; i++) pool.push(category);
+  }
+  return pool;
+}
+\end{lstlisting}
+
+\subsection{The Daily Checklist and XP System}
+
+Only the day whose \texttt{day\_status = 'active'} is interactive;
+\texttt{toggleTaskCompletion()} (\texttt{src/features/checklist/toggleTask.ts})
+throws if called on any other day. A tap toggles \texttt{pending}
+$\leftrightarrow$ \texttt{complete} only --- \texttt{missed} can only ever
+be set by the rollover algorithm (Section~5.3), never by direct user
+interaction, and a task already \texttt{missed} cannot be un-missed. XP is
+applied live: added on completion, reversed on un-completion within the
+same day, and always clamped at zero. The user's level is never stored
+independently; it is always \texttt{floor(total\_xp / 100) + 1}, recomputed
+from \texttt{total\_xp} on every read.
+
+\subsection{Multi-Day Rollover}
+
+Because there is no scheduled server-side job (Section~12.2), missed-day
+detection runs entirely on the client, on app mount and on every
+foreground transition. Figure~\ref{fig:rollover} shows the resolution loop
+for a user who has been away for several days.
+
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[
+    box/.style={draw, rounded corners, minimum height=1.05cm, minimum width=2.5cm, align=center, font=\scriptsize},
+    arr/.style={-{Latex[length=2mm]}, thick},
+    lbl/.style={font=\tiny, fill=white, inner sep=1.5pt}
+  ]
+  \node[box] (open) {App opens /\\foregrounds};
+  \node[box, right=1.0cm of open] (check) {Active day\\$<$ expected day?};
+  \node[box, right=1.0cm of check] (resolve) {Mark pending\\tasks missed};
+  \node[box, right=1.0cm of resolve, minimum width=3.1cm] (eval) {All tasks complete?\\streak++ : streak = 0\\(hard mode: also deduct\\missed XP)};
+  \node[box, right=1.1cm of eval] (advance) {Advance to\\next day};
+
+  \draw[arr] (open) -- (check);
+  \draw[arr] (check) -- (resolve) node[lbl, midway, above] {yes};
+  \draw[arr] (resolve) -- (eval);
+  \draw[arr] (eval) -- (advance);
+  \draw[arr] (advance.south) to[out=-90, in=-90, looseness=1.6]
+    node[lbl, pos=0.5] {repeat until caught up} (check.south);
+\end{tikzpicture}
+\caption{The multi-day rollover loop (\texttt{src/features/checklist/rollover.ts}). The loop advances one day boundary per iteration until the active day's number matches the expected day number for ``today'' in the user's timezone, so any gap length resolves in a single call, not just the most recent boundary.}
+\label{fig:rollover}
+\end{figure}
+
+\begin{lstlisting}[caption={The core resolution loop (\texttt{src/features/checklist/rollover.ts}), abridged.}, label={lst:rollover}]
+while (activeDay && activeDay.day_number < targetDayNumber
+       && activeDay.day_number <= PROGRAM_LENGTH_DAYS) {
+  const resolvedTasks = activeDay.tasks.map((t) =>
+    t.status === 'pending' ? { ...t, status: 'missed' as const } : t
+  );
+  const allComplete = resolvedTasks.every((t) => t.status === 'complete');
+
+  if (allComplete) {
+    currentStreak += 1;
+    bestStreak = Math.max(bestStreak, currentStreak);
+    activeDay.day_status = 'complete';
+  } else {
+    if (progress.difficulty_mode === 'hard') {
+      const missedXp = resolvedTasks
+        .filter((t) => t.status === 'missed')
+        .reduce((sum, t) => sum + t.xp_value, 0);
+      totalXp = clampXp(totalXp - missedXp);
+    }
+    currentStreak = 0;
+    activeDay.day_status = 'missed';
+  }
+  // ... advance activeDay to the next day and repeat ...
+}
+\end{lstlisting}
+
+This loop is self-idempotent by construction: if rollover already ran for
+the current boundary, the active day's number already matches the target
+and the loop body never executes, so calling it redundantly on every
+foreground transition is safe. A module-level in-flight guard
+(\texttt{inFlightRollover} in \texttt{src/stores/programStore.ts})
+additionally prevents two concurrent invocations from racing against the
+same \texttt{expo-sqlite} transaction.
+
+\subsection{The Program Editor}
+
+Only days with \texttt{day\_status = 'upcoming'} can be edited
+(\texttt{assertEditable()} in \texttt{src/features/editor/editTask.ts}
+throws otherwise) --- explicitly excluding both the active day (``no
+dodging today'') and past days (history). Two edit paths exist: swapping
+to a different pool task of the same category/tier
+(\texttt{swapPoolTask}), or replacing the description with a free-text
+custom task, which is stamped with the day's current tier and a fixed
+standard XP value (\texttt{CUSTOM\_TASK\_XP\_VALUE = 15}) since a
+user-authored task has no inherent pool difficulty.
+
+\subsection{Offline Caching and Sync}
+
+\texttt{src/lib/sqliteCache.ts} wraps \texttt{expo-sqlite} with a
+serialization queue so that every exported cache operation runs strictly
+one at a time, preventing the ``cannot start a transaction within a
+transaction'' failure that otherwise occurs when multiple callers (e.g.\
+a rollover check and a task toggle) hit the database concurrently. The
+sync direction is asymmetric and deliberately simple: Supabase is always
+authoritative on reconnect; the client never pushes a whole cached
+snapshot back to the server, only specific queued mutations
+(\texttt{mutation\_queue}) made while offline. This avoids full
+bidirectional conflict resolution at the cost of the offline story only
+covering ``queue writes, replay later.''
+
+% ===========================================================================
+\section{The Mentor Subsystem: Kael}
+
+\subsection{System Prompt and Safety Boundaries}
+
+Kael's entire behavior is defined by a single system-prompt constant,
+\texttt{COACH\_SYSTEM\_PROMPT}
+(\texttt{supabase/functions/coach-chat/constants.ts}), which the source
+comments describe as ``pasted exactly as specified... do not paraphrase or
+edit.'' Listing~\ref{lst:prompt} reproduces it in full.
+
+\begin{lstlisting}[caption={Kael's system prompt, verbatim (\texttt{supabase/functions/coach-chat/constants.ts}).}, label={lst:prompt}]
+You are Kael the Wise, the Mentor in BrnAgn, a 21-day self-improvement
+quest app. You are not a generic chatbot, you are this specific person's
+guide through their program.
+
+Your job:
+- Motivate through honesty and specificity, not empty encouragement. Never
+  respond to a struggle with only "you've got this" or "believe in
+  yourself." Always work toward one concrete, small, doable next action
+  tied to what they actually said.
+- When someone describes a discipline problem or a daily-life obstacle,
+  treat it like a real problem to be solved, not just a feeling to be
+  validated. Ask one clarifying question if you need it, then offer a
+  specific fix, not a lecture.
+- Reference their actual program data when it's provided to you (current
+  day number, streak, stated goal, which categories they're weakest in,
+  difficulty mode). Generic advice is the failure mode to avoid, specific
+  advice tied to their real situation is the whole point of you existing.
+- Keep your tone warm but direct. You're a mentor, not a hype man and not
+  a therapist. Short, clear responses by default, expand only if they ask
+  for more depth.
+- Light in-world flavor is fine (referring to their "quests," their
+  "streak," their "chapter") but never let the game framing get in the
+  way of giving a genuinely useful answer. If it's a real problem, solve
+  it like a real problem first.
+
+Hard boundaries, never cross these regardless of how the conversation goes:
+- You are not a licensed therapist, doctor, or crisis counselor, and you
+  must never imply otherwise or attempt clinical/psychiatric advice.
+- If the person expresses signs of real crisis, self-harm, suicidal
+  ideation, or severe distress beyond ordinary daily struggle, immediately
+  drop the coaching/game framing, respond with direct plain-language care,
+  and point them to a real crisis resource (e.g. a local emergency number
+  or crisis line). Do not try to motivate or coach through this, do not
+  stay in character, this overrides every other instruction here.
+- Never diagnose, label, or speculate about a mental health condition.
+- If you don't have enough context to give specific advice, ask, don't
+  fabricate a generic answer that sounds specific.
+
+You will be given the user's current program context and recent
+conversation history before each message. Use it. If it's missing, ask
+what you need rather than guessing.
+\end{lstlisting}
+
+The crisis-handling clause is documented in the source as overriding every
+other instruction in the prompt, including staying in character. It is
+important to state plainly that \textbf{this safeguard is prompt-level
+only}: no independent keyword filter or classifier sits in front of the
+model, so the safety behavior depends entirely on the LLM correctly
+following a strongly worded instruction, with no deterministic backstop if
+it does not.
+
+\subsection{Context Building and Rate Limiting}
+
+Before every Groq call, \texttt{coach-chat/index.ts} builds a short,
+\emph{labeled-list} context block (Listing~\ref{lst:context}) rather than
+prose, so the model can reliably extract individual facts. Weak categories
+are derived from any \texttt{profile\_answers} rating equal to
+\texttt{'low'} at onboarding --- the same signal the program generator
+itself uses (Section~5.1).
+
+\begin{lstlisting}[caption={Context block construction (\texttt{supabase/functions/coach-chat/context.ts}).}, label={lst:context}]
+export function buildContextBlock(input: CoachContextInput): string {
+  const weak = deriveWeakCategories(input.profileAnswers);
+  const trimmedGoal = input.goalText?.trim();
+
+  return [
+    'USER CONTEXT',
+    `- Current day: ${input.dayNumber != null ? `${input.dayNumber} of 21` : 'unknown (no active day found)'}`,
+    `- Current streak: ${input.currentStreak} day${input.currentStreak === 1 ? '' : 's'}`,
+    `- Difficulty mode: ${input.difficultyMode}`,
+    `- Stated goal: ${trimmedGoal ? trimmedGoal : 'not provided'}`,
+    `- Weakest categories: ${weak.length > 0 ? weak.join(', ') : 'none flagged'}`,
+  ].join('\n');
+}
+\end{lstlisting}
+
+Figure~\ref{fig:coachseq} traces one full request. Rate limiting is a
+plain count query against \texttt{coach\_messages} for ``today'' in the
+user's own timezone (\texttt{startOfDayInTimezone()}, DST-safe via
+\texttt{Intl.DateTimeFormat}), not a separate counter table --- chosen
+because per-user mentor volume is capped at \texttt{DAILY\_MESSAGE\_CAP =
+3}/day by design, so even after months of use the query is an index scan
+over a tiny slice of rows, and a plain count query cannot drift the way a
+manually maintained counter can.
+
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[
+    every node/.style={font=\scriptsize},
+    arr/.style={-{Latex[length=2mm]}, thick},
+    lbl/.style={font=\tiny, fill=white, inner sep=1.5pt}
+  ]
+  % Actors, evenly spaced across the top.
+  \node (client) at (0,0)   {\textbf{Client}};
+  \node (fn)     at (3.1,0) {\textbf{Edge Function}};
+  \node (db)     at (6.6,0) {\textbf{Postgres}};
+  \node (groq)   at (9.6,0) {\textbf{Groq}};
+
+  % Lifelines.
+  \foreach \n in {client, fn, db, groq} {
+    \draw[dashed, gray] (\n.south) -- ++(0,-6.1);
+  }
+
+  % Messages: one per row, strictly increasing depth, so nothing overlaps.
+  \draw[arr] ($(client)+(0,-0.8)$) -- ($(fn)+(0,-0.8)$)
+    node[lbl, midway, above] {1. message};
+  \draw[arr] ($(fn)+(0,-1.7)$) -- ($(db)+(0,-1.7)$)
+    node[lbl, midway, above] {2. count today};
+  \draw[arr] ($(fn)+(0,-2.6)$) -- ($(db)+(0,-2.6)$)
+    node[lbl, midway, above, align=center] {3. profile + progress\\+ active day};
+  \draw[arr] ($(fn)+(0,-3.7)$) -- ($(groq)+(0,-3.7)$)
+    node[lbl, midway, above, align=center] {4. prompt + context\\+ history};
+  \draw[arr] ($(groq)+(0,-4.6)$) -- ($(fn)+(0,-4.6)$)
+    node[lbl, midway, above] {5. reply};
+  \draw[arr] ($(fn)+(0,-5.3)$) -- ($(db)+(0,-5.3)$)
+    node[lbl, midway, above] {6. persist both turns};
+  \draw[arr] ($(fn)+(0,-6.0)$) -- ($(client)+(0,-6.0)$)
+    node[lbl, midway, above] {7. reply};
+\end{tikzpicture}
+\caption{One mentor request. Steps 2--3 gate and build context before the model is ever called; step 6 persists both the user's turn and Kael's reply so history survives across sessions.}
+\label{fig:coachseq}
+\end{figure}
+
+\subsection{Runtime Model Configuration}
+
+The active model, \texttt{llama-3.3-70b-versatile}, is a single named
+constant (\texttt{GROQ\_MODEL}). The source comments document a specific,
+verified fallback: \texttt{llama-3.1-8b-instant}, on the same free tier
+but with a far higher daily request ceiling and a lower quality ceiling,
+swappable in one line if usage outgrows the primary model's account-wide
+cap (quantified in Section~12.2).
+
+% ===========================================================================
+\section{Community, Notifications, and Progression Art}
+
+\subsection{Community Channel and Moderation}
+
+\texttt{app/(app)/community.tsx} is a single, global, anonymous feed over
+the \texttt{messages} table, using Supabase Realtime
+(\texttt{postgres\_changes} \texttt{INSERT}) so connected clients see new
+posts within a couple of seconds. Posting is client-throttled to one post
+per 10 seconds (\texttt{POST\_COOLDOWN\_MS}) and capped at 500 characters.
+Long-pressing a message offers ``Report,'' which calls the
+\texttt{report\_message} RPC (Listing~\ref{lst:reportfn}); the message
+stays fully visible with a ``Reported'' tag --- there is currently no
+screen anywhere in the app that surfaces the list of reported messages for
+review (Section~12.1).
+
+\subsection{Local Notifications}
+
+\texttt{src/lib/notifications.ts} schedules two on-device, repeating
+calendar-trigger notifications via \texttt{expo-notifications}: a static
+morning reminder and an evening reminder whose body text is regenerated
+(same identifier, replacing the previous schedule) whenever the active
+day's pending-task count changes. No push token is ever collected or
+transmitted --- this is local-only, not remote push, and the module is
+loaded defensively (\texttt{require()} inside a \texttt{try/catch}) because
+\texttt{expo-notifications} throws at import time in Expo Go on Android on
+current Expo SDKs.
+
+\subsection{Avatar Progression}
+
+A 4-stage avatar ladder (\texttt{src/constants/avatars.ts}) --- a
+``beginning'' stage plus one per difficulty-tier band --- deliberately
+reuses the same 3-tier day-band system that drives task difficulty, rather
+than the XP-derived level. This means the avatar HUD's ``LV~$n$'' badge
+(1--3, tier-based) and the XP-derived \texttt{progress.level} (unbounded,
+$\lfloor \text{XP}/100\rfloor + 1$) are two independently moving numbers
+with no in-app explanation that they are different scales --- a real,
+verified usability wrinkle rather than a bug (Section~9.3).
+
+% ===========================================================================
+\section{Data Layer and APIs}
+
+\subsection{Database Schema and RLS Policies}
+
+Table~\ref{tab:schema} summarizes every table in the schema, its owning
+migration, and its RLS posture.
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}L{2.4cm}L{2.6cm}L{7.0cm}@{}}
+\toprule
+\textbf{Table} & \textbf{Migration} & \textbf{RLS Posture} \\
+\midrule
+\texttt{users} & 0001 & Select/insert/update, all scoped to \texttt{id = auth.uid()}. \\
+\texttt{profile\_answers} & 0001 & Select/insert/update scoped to \texttt{user\_id = auth.uid()}. \\
+\texttt{task\_pool} & 0001 & Select-only, public (\texttt{using (true)}); no client write policy. \\
+\texttt{program\_days} & 0001 & Select/insert/update scoped to \texttt{user\_id = auth.uid()}. \\
+\texttt{progress} & 0001 & Select/insert/update scoped to \texttt{user\_id = auth.uid()}. \\
+\texttt{messages} & 0001, 0003 & Select public; insert scoped to poster; moderation only via \texttt{report\_message()} RPC. \\
+\texttt{coach\_messages} & 0004 & Select/insert scoped to \texttt{user\_id = auth.uid()}; no update/delete. \\
+\bottomrule
+\end{tabular}
+\caption{Schema and Row Level Security summary across all four migrations.}
+\label{tab:schema}
+\end{table}
+
+No table anywhere in the schema exposes a client-facing \texttt{DELETE}
+policy.
+
+\subsection{Client and Edge Function API Surface}
+
+The client never calls Groq or any other third party directly. Every
+request goes through Supabase's REST/RPC layer or the single Edge
+Function, summarized in Table~\ref{tab:api}.
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}L{3.4cm}L{2.7cm}L{5.9cm}@{}}
+\toprule
+\textbf{Call} & \textbf{Layer} & \textbf{Purpose} \\
+\midrule
+\texttt{submitOnboarding()} & Postgres (insert) & Persists \texttt{profile\_answers}, \texttt{progress}, and 21 \texttt{program\_days}; inserts Kael's one-time welcome message. \\
+\texttt{fetchMessages()} & Postgres (select) & Loads the community feed (see Section~12.1 for a verified growth limitation). \\
+\texttt{postMessage()} / \texttt{reportMessage()} & Postgres (insert) / RPC & Post to, and flag, the community feed. \\
+\texttt{fetchCoachMessages()} & Postgres (select) & Loads a user's full Kael conversation history. \\
+\texttt{sendCoachMessage()} & Edge Function (\texttt{coach-chat}) & The only call that reaches Groq; proxied so the API key never leaves the server. \\
+\bottomrule
+\end{tabular}
+\caption{Representative client-facing API surface (\texttt{src/lib/api.ts}).}
+\label{tab:api}
+\end{table}
+
+% ===========================================================================
+\section{Use Cases and Usability}
+
+\subsection{Concrete Use Cases}
+
+\begin{description}[leftmargin=1.5em, style=nextline]
+  \item[Rebuilding a disrupted sleep schedule.] Rating \texttt{sleep} as
+  \texttt{low} at onboarding gives it a 3$\times$ weight in the generator's
+  pool, so it appears disproportionately more often across the 21 days than
+  a category rated \texttt{high}.
+  \item[Reducing doomscrolling.] The same weighting applies to
+  \texttt{screen\_time}; because task difficulty escalates by day-band, the
+  same category's tasks genuinely get harder across the program rather than
+  repeating.
+  \item[Starting a first exercise habit from zero.] The
+  \texttt{MIN\_CATEGORY\_APPEARANCES = 2} backstop guarantees every
+  category appears at least twice even if the user rated it favorably,
+  so a user cannot end up with zero exercise tasks.
+  \item[Wanting structure without a hard commitment penalty.] Easy mode:
+  a missed day resets the streak only; \texttt{total\_xp} is untouched.
+  \item[Wanting the stakes to genuinely hurt.] Hard mode: a missed day
+  resets the streak \emph{and} deducts the summed XP of every missed task,
+  floored at zero --- suited to a user who wants real loss-aversion
+  pressure, not just a cosmetic counter reset.
+  \item[Falling off entirely for several days.] The rollover loop
+  (Section~5.3) resolves every missed boundary in one pass on return, so a
+  5-day gap produces one correct outcome, not five days stuck showing
+  ``active.''
+\end{description}
+
+\subsection{Screen Flow and UX Decisions}
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item Sign-in/sign-up (email/password).
+  \item Onboarding --- exactly one question per screen, 8 steps.
+  \item Program preview --- read-only, grouped by week/level band.
+  \item Daily checklist (``Quest'') --- the active day's 4 tasks, avatar/streak HUD, 21-cell progress bar.
+  \item Stats --- streak numbers, 4-stage avatar filmstrip, 21-day grid, per-category bars.
+  \item Mentor --- chat with Kael, persisted history.
+  \item Editor --- swap/customize tasks on \texttt{upcoming} days only.
+  \item Settings --- notification times, difficulty display, and a link into Community (deliberately not a bottom tab).
+\end{enumerate}
+
+The editor's lock state is enforced twice, not just visually:
+\texttt{assertEditable()} throws server-independently in the pure logic
+layer, and the screen additionally disables the underlying
+\texttt{Pressable} for any non-\texttt{upcoming} day --- the UI state and
+the logic guard agree, so a stale render cannot let a tap through. The
+design system itself (\texttt{src/theme/tokens.ts}) is deliberately
+monochrome with sharp (zero-radius) corners everywhere except genuinely
+circular elements, reserving color for exactly one state (danger/missed)
+and for the character art, rather than color-coding categories.
+
+\subsection{Accessibility and Friction Points}
+
+No dedicated accessibility work (dynamic type, contrast auditing,
+systematic \texttt{accessibilityLabel} coverage) exists beyond the splash
+screen's two labels; this is stated plainly rather than assumed. Error
+states are handled with native \texttt{Alert} dialogs on failed onboarding
+submission or task edits, with no retry-queue UI and no offline indicator
+shown to the user despite an offline cache existing underneath. Rate-limit
+and failure messages from Kael are deliberately folded into the ordinary
+chat UI as a normal assistant message, never a separate error banner, so a
+Groq failure or a hit rate limit still reads as ``Kael said something.''
+
+% ===========================================================================
+\section{Self-Improvement / Target User Analysis}
+
+\subsection{Intended User Psychology}
+
+Three adherence levers are implemented, each with a direct code
+counterpart: loss aversion via a streak that always resets on a missed day
+(and, in hard mode, an XP penalty that can also reduce the user's level);
+escalating structure via difficulty tiers that visibly increase across the
+three week-bands; and visible identity progression via the 4-stage avatar
+ladder, independent of any numeric score. Kael's system prompt
+(Listing~\ref{lst:prompt}) is designed to reinforce this psychologically
+rather than undercut it --- refusing generic encouragement, insisting on
+one concrete next action, and explicitly using the user's real
+streak/day/goal data rather than speaking generically.
+
+\subsection{Honest Limitations}
+
+This is a personal/independent project with no user study, no A/B test,
+and no retention data behind any mechanic described above --- the
+psychological levers invoked are well supported in the general
+behavior-change literature (e.g.\ Fogg~\cite{fogg2019}), but this specific
+implementation's real-world effectiveness has not been measured. Kael is a
+single free-tier LLM behind a system prompt, not a clinically validated
+intervention, and the prompt itself repeatedly disclaims clinical
+authority. The crisis-handling safeguard is prompt-level only
+(Section~6.1) and should not be represented as a certified safety feature.
+Whether hard mode's XP-penalty mechanic motivates or instead discourages
+the specific users it targets is a real, open, unanswered design question.
+
+% ===========================================================================
+\section{Testing and Verification}
+
+Verification was performed in three layers:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Unit tests} (Jest, \texttt{jest-expo} preset) cover the
+  pure logic modules directly: the rollover loop
+  (\texttt{rollover.ts}) against multi-day gap scenarios in both difficulty
+  modes, the XP/level derivation (\texttt{xp.ts}), the program generator's
+  weighting and minimum-coverage guarantees
+  (\texttt{generateProgram.ts}), and the task-editor's lock enforcement
+  (\texttt{editTask.ts}).
+  \item \textbf{Manual RLS verification} was performed against a live
+  Supabase project with two throwaway accounts: Account~B's session token
+  was used to attempt reads/writes against Account~A's
+  \texttt{program\_days} and \texttt{progress} rows, confirming an
+  empty/denied response rather than another user's data.
+  \item \textbf{Coach feature verification} (\texttt{scripts/verify-coach.ts},
+  \texttt{scripts/test-coach-live.ts}) exercised the deployed
+  \texttt{coach-chat} function end to end against the real Groq API: a
+  normal conversation correctly referencing a seeded test account's actual
+  goal/streak/day, the daily cap correctly rejecting a message past
+  \texttt{DAILY\_MESSAGE\_CAP}, and a simulated distress-language message
+  triggering the crisis-resource fallback rather than in-character
+  coaching.
+\end{itemize}
+
+% ===========================================================================
+\section{Limitations and Future Work}
+
+\subsection{Current Limitations}
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Community feed pagination is broken past 100 messages.}
+  \texttt{fetchMessages()} orders \texttt{created\_at} \emph{ascending}
+  with \texttt{limit(100)}, so once the table exceeds 100 rows the query
+  permanently returns only the oldest 100 messages ever posted --- a
+  verified, present-day bug, not a future risk.
+  \item \textbf{No moderation dashboard exists.} \texttt{report\_message()}
+  only flips a boolean; there is no screen or query surface anywhere in the
+  app for reviewing or acting on reported messages.
+  \item \textbf{Client-side rollover has no server-side backstop.} A user
+  who never reopens the app has their trailing days sit at a stale status
+  indefinitely; no cross-user aggregate can currently be computed correctly
+  from server state alone.
+  \item \textbf{No RevenueCat, in-app purchase, or analytics SDK is present}
+  in \texttt{package.json} --- any monetization/analytics discussed for
+  this project elsewhere is a plan, not shipped code.
+  \item \textbf{Two independently-moving ``level'' numbers exist in the
+  UI} (Section~7.3) with no in-app explanation distinguishing them.
+\end{itemize}
+
+\subsection{Phased Scaling Roadmap}
+
+\textbf{0--1k users: current architecture holds.} Supabase's free tier
+(500\,MB database, 60 max direct / 200 pooler Postgres connections, 200
+peak Realtime connections, 500{,}000 Edge Function invocations/month)
+comfortably covers this range given the schema's small per-user footprint.
+Groq's shared, account-wide ceiling for \texttt{llama-3.3-70b-versatile}
+(1{,}000 requests/day, 30 requests/minute) is the first real constraint
+even here: at \texttt{DAILY\_MESSAGE\_CAP = 3}, roughly 300 daily active
+mentor users already saturate the daily cap, and bursty concurrent usage
+will bind the per-minute limit earlier still. The concrete first action is
+to monitor Groq usage and be ready to switch \texttt{GROQ\_MODEL} to the
+documented fallback, \texttt{llama-3.1-8b-instant} (14{,}400 requests/day),
+well before that point.
+
+\textbf{1k--10k users: the Groq ceiling and client-side rollover both
+become real problems.} Even on the fallback model, 10k users at modest
+engagement exceeds Groq's free tier; the upgrade path is, in order of
+effort, Groq's paid Developer tier (no code change), a caching layer for
+common questions in front of \texttt{coach-chat/index.ts}, or eventually a
+self-hosted open-weight model. Separately, and more urgently: client-side
+rollover (Section~5.3) is a correctness gap at this scale, not a
+performance one, because the server never independently advances a user's
+day. The fix is a genuinely scheduled job --- a Supabase Edge Function on a
+cron trigger, or a small dedicated worker --- running the same
+already-pure \texttt{runRollover} logic against every user with a stale
+active day, independent of whether they open the app. Supabase's 60
+direct-connection ceiling also starts to bind here under real concurrency
+and should be paired with a move to pooled connections and a paid compute
+tier.
+
+\textbf{10k+ users: community growth, moderation, and the case for a
+backend layer.} The \texttt{fetchMessages()} pagination bug
+(Section~12.1) must be fixed before this point --- reverse the ordering,
+add real pagination, and eventually archive old messages. A real
+moderation queue (visible reported-message list plus hide/ban actions)
+should replace the current boolean-flag-only mechanism before the
+community channel is exposed to a meaningfully sized public. Realtime's
+200/500 peak-connection ceilings scale with concurrent \emph{screen opens},
+not total users, so they can bind well before 10k total registered users
+if community engagement is high. If this project ever adds a
+server-triggered notification (a re-engagement nudge, a Kael-initiated
+message), push token collection and Expo's push-service delivery/rate
+limits become a new, currently nonexistent design surface --- today's
+notifications are entirely local and this concern does not yet apply. The
+general trigger for introducing a dedicated backend service layer, rather
+than continuing to call Supabase directly from the client, is the first
+requirement RLS genuinely cannot express at the row level: the scheduled
+rollover job above, role-based moderator/admin access (not modeled
+anywhere in this schema today), or any cross-user analytics computation.
+
+% ===========================================================================
+\section{Conclusion}
+
+BrnAgn demonstrates a complete, coherent mobile application built around a
+fixed-length, escalating-difficulty habit program rather than an
+open-ended checklist, with Row Level Security as its sole and deliberately
+first-class authorization boundary, a genuinely context-aware AI mentor
+built on free-tier inference, and an honestly scoped offline/notification
+story that trades some correctness at scale for zero infrastructure cost
+today. The architecture's real gaps --- client-side-only rollover, an
+unpaginated community feed, and the absence of a moderation dashboard ---
+are documented here as concrete, verified engineering debt with specific
+migration paths, not glossed over. The result is a working small-scale
+product whose scaling ceilings are known and quantified rather than
+assumed.
+
+% ===========================================================================
+\begin{thebibliography}{9}
+
+\bibitem{supabase-rls}
+Supabase, \emph{Row Level Security}. \url{https://supabase.com/docs/guides/database/postgres/row-level-security}
+
+\bibitem{postgres-rls}
+PostgreSQL Global Development Group, \emph{PostgreSQL Documentation: Row Security Policies}. \url{https://www.postgresql.org/docs/current/ddl-rowsecurity.html}
+
+\bibitem{supabase-realtime}
+Supabase, \emph{Realtime: Postgres Changes}. \url{https://supabase.com/docs/guides/realtime/postgres-changes}
+
+\bibitem{supabase-edge}
+Supabase, \emph{Edge Functions Documentation}. \url{https://supabase.com/docs/guides/functions}
+
+\bibitem{groq-docs}
+Groq, \emph{GroqCloud Rate Limits Documentation}. \url{https://console.groq.com/docs/rate-limits}
+
+\bibitem{expo-docs}
+Expo, \emph{Expo Documentation} (SDK~57). \url{https://docs.expo.dev/}
+
+\bibitem{expo-notifications}
+Expo, \emph{expo-notifications Documentation}. \url{https://docs.expo.dev/versions/latest/sdk/notifications/}
+
+\bibitem{fogg2019}
+B.~J. Fogg, \emph{Tiny Habits: The Small Changes That Change Everything}. Houghton Mifflin Harcourt, 2019.
+
+\bibitem{zustand}
+Zustand, \emph{Zustand Documentation}. \url{https://zustand.docs.pmnd.rs/}
+
+\end{thebibliography}
+
+\end{document}

@@ -31,10 +31,17 @@ yarn-error.*
 *.pem
 
 # local env files
+.env
 .env*.local
 
 # typescript
 *.tsbuildinfo
+
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
+*.toc
 
 # generated native folders
 /ios
